@@ -2054,16 +2054,78 @@ def test_1d_decision_card_uses_locked_turso_target_and_invalidation():
     store.close()
 
 
+def test_sparse_stored_plan_chart_keeps_levels_and_uses_only_finite_values():
+    from ui.charts import build_qf_projected_candles_chart_html
+
+    now_ms = 1_700_100_000_000
+    close_ms = now_ms + DAY
+    sim = {
+        "available": True,
+        "horizon": "1d",
+        "created_ms": now_ms,
+        "window_close_ms": close_ms,
+        "origin": 80_000.0,
+        "directional_regime": "BEARISH",
+        "exact_target_price": 78_000.0,
+        "exact_target_time_ms": now_ms + HOUR,
+        "projected_high": {"price": 82_000.0, "t_ms": now_ms + HOUR},
+        "projected_low": {"price": 77_500.0, "t_ms": now_ms + HOUR},
+        "invalidation_a": {"above": 82_500.0},
+        "trade_zones": {
+            "short_zone": {"low": 80_500.0, "high": 81_000.0},
+        },
+        "trajectory": [79_500.0, float("nan"), None],
+        "timestamps": [now_ms + HOUR, now_ms + 2 * HOUR, now_ms + 3 * HOUR],
+        "band68_high": [81_000.0, float("nan"), None],
+        "band68_low": [79_000.0, 78_500.0, None],
+        "projected_candles": [],
+    }
+
+    chart = qf_horizon_chart_payload(sim, None, now_ms=now_ms)
+    html = build_qf_projected_candles_chart_html(sim, None, now_ms=now_ms)
+    payload = json.loads(html.split("const P = ", 1)[1].split(";", 1)[0])
+
+    assert chart["candles"] == []
+    assert chart["path"] == [
+        {"time": now_ms // 1000, "value": 80_000.0},
+        {"time": (now_ms + HOUR) // 1000, "value": 78_000.0},
+    ]
+    assert payload["anchorPrice"] == 80_000.0
+    assert payload["windowClose"] == close_ms // 1000
+    assert payload["lines"]
+    assert "A sparse stored plan can have levels but no candles" in html
+    assert "if (P.projectedOnly && (real || badgeSeries))" in html
+
+    created_ms = now_ms - 2 * DAY
+    stale = {
+        **sim,
+        "created_ms": created_ms,
+        "window_open_ms": created_ms,
+        "window_close_ms": created_ms + HOUR,
+        "timestamps": [created_ms + HOUR, created_ms + 2 * HOUR, created_ms + 3 * HOUR],
+        "projected_high": {"price": 82_000.0, "t_ms": created_ms + HOUR},
+        "projected_low": {"price": 77_500.0, "t_ms": created_ms + HOUR},
+    }
+    fallback_chart = qf_horizon_chart_payload(stale, None, now_ms=now_ms)
+
+    assert fallback_chart["now"] == created_ms // 1000
+    assert fallback_chart["path"][-1]["time"] == (created_ms + HOUR) // 1000
+    assert fallback_chart["windowClose"] == (created_ms + HOUR) // 1000
+
+
 def test_active_horizon_selection_requires_covering_window_and_uses_latest_version():
     opened, closed = qf_horizons.window_bounds("1d", 1_700_100_000_000)
     now_ms = opened + 12 * HOUR
     rows = [
         {"id": 1, "horizon": "1d", "window_open_ms": opened,
-         "window_close_ms": closed, "version": 1, "status": "SUPERSEDED"},
+         "window_close_ms": closed, "version": 1, "status": "SUPERSEDED",
+         "payload": {"available": True}},
         {"id": 2, "horizon": "1d", "window_open_ms": opened,
-         "window_close_ms": closed, "version": 2, "status": "SCENARIO A ACTIVE"},
+         "window_close_ms": closed, "version": 2, "status": "SCENARIO A ACTIVE",
+         "payload": {"available": True}},
         {"id": 3, "horizon": "1d", "window_open_ms": opened,
-         "window_close_ms": now_ms, "version": 3, "status": "SCENARIO A ACTIVE"},
+         "window_close_ms": now_ms, "version": 3, "status": "SCENARIO A ACTIVE",
+         "payload": {"available": True}},
     ]
 
     active = panels.select_active_horizon_plan(rows, "1d", opened, now_ms=now_ms)
@@ -2084,6 +2146,26 @@ def test_active_horizon_selection_accepts_target_hit_rows(status):
     }
 
     assert panels.select_active_horizon_plan([row], "1d", opened, now_ms=now_ms) == row
+
+
+def test_active_horizon_selection_skips_unavailable_latest_and_keeps_closed_plan_fallback():
+    opened, closed = qf_horizons.window_bounds("1d", 1_700_100_000_000)
+    now_ms = opened + 12 * HOUR
+    latest = {
+        "id": 9, "horizon": "1d", "window_open_ms": opened,
+        "window_close_ms": closed, "version": 3, "status": "SCENARIO A ACTIVE",
+        "payload": {"available": False},
+    }
+    previous = {
+        "id": 8, "horizon": "1d", "window_open_ms": opened - DAY,
+        "window_close_ms": opened, "version": 2, "status": "CLOSED",
+        "payload": {"origin": 80_000.0, "exact_target_price": 78_000.0},
+    }
+
+    selected = panels.select_active_horizon_plan(
+        [latest, previous], "1d", opened, now_ms=now_ms)
+
+    assert selected is previous
 
 
 def test_monthly_active_view_uses_locked_close_as_exact_target_and_hides_superseded():
@@ -2608,9 +2690,9 @@ def test_horizon_ui_selects_highest_non_superseded_version():
         {"horizon": "1w", "window_open_ms": 10, "version": 1,
          "status": "SUPERSEDED"},
         {"horizon": "1w", "window_open_ms": 10, "version": 0,
-         "status": "SCENARIO A ACTIVE"},
+         "status": "SCENARIO A ACTIVE", "payload": {"available": True}},
         {"horizon": "1w", "window_open_ms": 10, "version": 2,
-         "status": "SCENARIO B ACTIVE"},
+         "status": "SCENARIO B ACTIVE", "payload": {"available": True}},
     ]
 
     assert panels.select_active_horizon_plan(rows, "1w", 10)["version"] == 2

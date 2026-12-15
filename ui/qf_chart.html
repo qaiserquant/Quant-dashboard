@@ -152,8 +152,26 @@ if (P.projectedOnly && P.projectedCandles && P.projectedCandles.length) {
   if (!badgeSeries) badgeSeries = pc;
   pc.setData(P.projectedCandles.map(c => ({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
 }
+// A sparse stored plan can have levels but no candles. Use its persisted origin or first
+// persisted level only as the chart's scale anchor; never synthesize a market price.
+if (P.projectedOnly && !badgeSeries) {
+  const firstBadge = (P.axisBadges || []).find(b => Number.isFinite(b.price));
+  const anchorPrice = Number.isFinite(P.anchorPrice) ? P.anchorPrice : firstBadge && firstBadge.price;
+  if (Number.isFinite(anchorPrice)) {
+    badgeSeries = chart.addSeries(LW.LineSeries, { color: 'rgba(0,0,0,0)', lineWidth: 1,
+      priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+    const endTime = Number.isFinite(P.windowClose) && P.windowClose > P.origin
+      ? P.windowClose : P.origin;
+    const points = [{time: P.origin, value: anchorPrice}];
+    if (endTime > P.origin) points.push({time: endTime, value: anchorPrice});
+    badgeSeries.setData(points);
+  }
+}
 // Price badges use explicit pixel spacing so nearby levels remain readable.
-const lastT = P.whitespace.length ? P.whitespace[P.whitespace.length - 1].time : (P.candles.length ? P.candles[P.candles.length - 1].time : P.origin);
+const lastT = Number.isFinite(P.windowClose) && P.windowClose > P.origin
+  ? P.windowClose
+  : (P.whitespace.length ? P.whitespace[P.whitespace.length - 1].time
+    : (P.candles.length ? P.candles[P.candles.length - 1].time : P.origin));
 P.lines.forEach(l => {
   if (real || badgeSeries) (real || badgeSeries).createPriceLine({ price: l.price, color: l.color, lineWidth: l.style === 'solid' ? 2 : 1,
     lineStyle: l.style === 'solid' ? LW.LineStyle.Solid
@@ -196,7 +214,7 @@ class Box {
   updateAllViews() { this._views.forEach(v => v.update()); }
   paneViews() { return this._views; }
 }
-if (P.projectedOnly) P.boxes.forEach(b => (real || badgeSeries).attachPrimitive(new Box(b)));
+if (P.projectedOnly && (real || badgeSeries)) P.boxes.forEach(b => (real || badgeSeries).attachPrimitive(new Box(b)));
 // the "now" anchor: one vertical line, labelled at its head, where the candles end and the forecast begins
 class VLineRenderer {
   constructor(x, color, label) { this._x = x; this._color = color; this._label = label; }

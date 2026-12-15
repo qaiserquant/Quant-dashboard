@@ -468,6 +468,13 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
         "1M": 7 * 86_400_000,
     }.get(horizon, 3_600_000)
     cutoff_ms = int(now_ms or sim.get("created_ms") or 0)
+    window_open_ms = int(sim.get("window_open_ms") or 0)
+    window_close_ms = int(sim.get("window_close_ms") or 0)
+    if (window_open_ms and window_close_ms
+            and not window_open_ms <= cutoff_ms < window_close_ms):
+        stored_anchor_ms = int(sim.get("created_ms") or window_open_ms)
+        if stored_anchor_ms > 0:
+            cutoff_ms = stored_anchor_ms
     if frame is None or getattr(frame, "empty", True):
         candles = []
     else:
@@ -491,40 +498,62 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     if not projection_start_ms:
         projection_start_ms = int(sim.get("created_ms") or 0)
     projection_start = projection_start_ms // 1000
+    source_candles = (
+        projected_source.get("projected_candles")
+        or sim.get("projected_candles") or []
+    )
     trajectory = active_view.get("trajectory") or sim.get("trajectory") or []
     timestamps = active_view.get("timestamps") or sim.get("timestamps") or []
+    if not trajectory and source_candles:
+        trajectory = [
+            candle.get("close")
+            for candle in source_candles
+        ]
+        timestamps = [
+            candle.get("timestamp_ms", candle.get("t_ms"))
+            for candle in source_candles
+        ]
     band68_lo = projected_source.get("band68_low") or sim.get("band68_low") or []
     band68_hi = projected_source.get("band68_high") or sim.get("band68_high") or []
     band95_lo = projected_source.get("band95_low") or sim.get("band95_low") or []
     band95_hi = projected_source.get("band95_high") or sim.get("band95_high") or []
     band997_lo = projected_source.get("band997_low") or sim.get("band997_low") or []
     band997_hi = projected_source.get("band997_high") or sim.get("band997_high") or []
-    origin_price = float(active_view.get("projection_origin") or sim["origin"])
-    path = [{"time": projection_start, "value": origin_price}]
-    band68_h = [{"time": projection_start, "value": origin_price}]
-    band68_l = [{"time": projection_start, "value": origin_price}]
-    band95_h = [{"time": projection_start, "value": origin_price}]
-    band95_l = [{"time": projection_start, "value": origin_price}]
-    band997_h = [{"time": projection_start, "value": origin_price}]
-    band997_l = [{"time": projection_start, "value": origin_price}]
+    origin_price = _f(active_view.get("projection_origin"))
+    if origin_price is None:
+        origin_price = _f(sim.get("origin"))
+    if origin_price is None and source_candles:
+        origin_price = _f(source_candles[0].get("open"))
+    if origin_price is None and trajectory:
+        origin_price = _f(trajectory[0])
+    path = ([{"time": projection_start, "value": origin_price}]
+            if origin_price is not None else [])
+    band68_h = list(path)
+    band68_l = list(path)
+    band95_h = list(path)
+    band95_l = list(path)
+    band997_h = list(path)
+    band997_l = list(path)
     for i, value in enumerate(trajectory):
-        t_ms = int(timestamps[i]) if i < len(timestamps) else projection_start_ms
+        chart_value = _f(value)
+        if chart_value is None:
+            continue
+        try:
+            t_ms = int(timestamps[i]) if i < len(timestamps) else projection_start_ms
+        except (TypeError, ValueError, OverflowError):
+            continue
         if t_ms <= projection_start_ms:
             continue
         t = t_ms // 1000
-        path.append({"time": t, "value": float(value)})
-        if i < len(band68_hi):
-            band68_h.append({"time": t, "value": float(band68_hi[i])})
-        if i < len(band68_lo):
-            band68_l.append({"time": t, "value": float(band68_lo[i])})
-        if i < len(band95_hi):
-            band95_h.append({"time": t, "value": float(band95_hi[i])})
-        if i < len(band95_lo):
-            band95_l.append({"time": t, "value": float(band95_lo[i])})
-        if i < len(band997_hi):
-            band997_h.append({"time": t, "value": float(band997_hi[i])})
-        if i < len(band997_lo):
-            band997_l.append({"time": t, "value": float(band997_lo[i])})
+        path.append({"time": t, "value": chart_value})
+        for values, target in (
+            (band68_hi, band68_h), (band68_lo, band68_l),
+            (band95_hi, band95_h), (band95_lo, band95_l),
+            (band997_hi, band997_h), (band997_lo, band997_l),
+        ):
+            band_value = _f(values[i]) if i < len(values) else None
+            if band_value is not None:
+                target.append({"time": t, "value": band_value})
     exact_target = (active_view.get("target") or {}).get("price")
     if exact_target is None:
         exact_target = sim.get("exact_target_price")
@@ -533,17 +562,17 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     if exact_target is None:
         exact_target = (sim.get("projected_close") or {}).get(
             "price", sim.get("exact_target_price"))
+    exact_target = _f(exact_target)
     if path and exact_target is not None:
-        path[-1]["value"] = float(exact_target)
+        path[-1]["value"] = exact_target
     last_real = candles[-1]["time"] if candles else projection_start
     future = [x["time"] for x in path if x["time"] > last_real]
     projected_candles = []
-    source_candles = (
-        projected_source.get("projected_candles")
-        or sim.get("projected_candles") or []
-    )
     for index, candle in enumerate(source_candles):
-        candle_ms = int(candle.get("timestamp_ms") or 0)
+        try:
+            candle_ms = int(candle.get("timestamp_ms") or candle.get("t_ms") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
         if candle_ms <= projection_start_ms:
             continue
         prices = {
@@ -565,14 +594,42 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
             **prices,
             "timePkt": str(candle.get("time_pkt") or ""),
         })
+    chart_end_ms = window_close_ms
+    if chart_end_ms <= projection_start_ms:
+        stored_times = [
+            int(value) for value in timestamps
+            if _f(value) is not None and int(value) > projection_start_ms
+        ]
+        stored_times.extend(
+            int(candle["time"]) * 1000
+            for candle in projected_candles
+            if int(candle["time"]) * 1000 > projection_start_ms
+        )
+        for level in (
+            active_view.get("projected_high") or sim.get("projected_high") or {},
+            active_view.get("projected_low") or sim.get("projected_low") or {},
+            active_view.get("projected_close") or sim.get("projected_close") or {},
+        ):
+            try:
+                level_ms = int(level.get("t_ms") or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if level_ms > projection_start_ms:
+                stored_times.append(level_ms)
+        chart_end_ms = max(stored_times, default=projection_start_ms)
     previous_verdict = sim.get("previous_window_verdict") or {}
-    previous_candles = [
-        {"time": int(candle["timestamp_ms"]) // 1000,
-         "open": float(candle["open"]), "high": float(candle["high"]),
-         "low": float(candle["low"]), "close": float(candle["close"])}
-        for candle in (previous_verdict.get("projected_candles") or [])
-        if candle.get("timestamp_ms") is not None
-    ]
+    previous_candles = []
+    for candle in previous_verdict.get("projected_candles") or []:
+        try:
+            candle_time = int(candle.get("timestamp_ms"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        prices = {
+            key: _f(candle.get(key))
+            for key in ("open", "high", "low", "close")
+        }
+        if all(value is not None for value in prices.values()):
+            previous_candles.append({"time": candle_time // 1000, **prices})
     exact_time = (active_view.get("projected_close") or {}).get("t_ms")
     if exact_time is None:
         exact_time = (sim.get("scenario_a") or {}).get("exact_target_time_ms")
@@ -585,7 +642,7 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
 
     axis_badges = [
         badge for badge in (
-            {"price": float(exact_target), "title": "Exact Destination", "color": p["accent"]}
+            {"price": exact_target, "title": "Exact Destination", "color": p["accent"]}
             if exact_target is not None else None,
             end_badge(band68_h, "sigma1_up", p["up"]),
             end_badge(band68_l, "sigma1_dn", p["up"]),
@@ -616,14 +673,16 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
             "boxes": boxes, "lines": lines,
             "projectedOnly": False,
             "now": cutoff_ms // 1000 if cutoff_ms else projection_start,
-            "origin": projection_start}
+            "origin": projection_start,
+            "anchorPrice": origin_price,
+            "windowClose": chart_end_ms // 1000}
 
 
 def build_qf_horizon_chart_html(sim: dict, frame, dark: bool = True, height: int = 520,
                                 signal: bool = True, now_ms: int | None = None) -> str:
     p = palette(dark, signal)
     payload = json.dumps(
-        qf_horizon_chart_payload(sim, frame, dark, signal, now_ms),
+        _clean_chart_payload(qf_horizon_chart_payload(sim, frame, dark, signal, now_ms)),
         separators=(",", ":"), allow_nan=False)
     return (_QF_TEMPLATE.replace("__LIB__", LIGHTWEIGHT_CHARTS_URL).replace("__HEIGHT__", str(height))
             .replace("__PANEL__", p["panel"]).replace("__PAYLOAD__", payload))

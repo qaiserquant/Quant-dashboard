@@ -148,7 +148,7 @@ def test_quant_forecast_view_reads_only_current_turso_horizon_rows():
     assert '"1-Hour", "4-Hour", "1-Day (24h)", "1-Week", "1-Month"' in qf_view
     assert '"1h": "15m"' in qf_view
     assert "store.qf_horizon_plans" in qf_view
-    assert "limit=5" in qf_view
+    assert "limit=100" in qf_view
     assert "limit=10000" not in qf_view
     assert "int(_qf_row.get(\"window_open_ms\") or 0) <= now_ms" in qf_view
     assert "load_daily_plan_window" not in qf_view
@@ -460,7 +460,7 @@ def test_quant_forecast_horizon_switch_keeps_the_top_level_screen(app):
         assert not at.exception, [e.value for e in at.exception]
         assert at.radio(key="screen").value == "qf"
         assert at.button_group(key="qf_horizon").value == horizon
-    assert any("No valid stored plan is available" in item.value for item in at.info)
+    assert any("No displayable stored plan is available" in item.value for item in at.info)
 
 
 def test_missing_quant_forecast_row_renders_notice_and_downstream_content(app, monkeypatch):
@@ -469,8 +469,109 @@ def test_missing_quant_forecast_row_renders_notice_and_downstream_content(app, m
     at = visit(app, "qf")
 
     assert not at.exception, [e.value for e in at.exception]
-    assert any("No valid stored plan is available" in item.value for item in at.info)
+    assert any("No displayable stored plan is available" in item.value for item in at.info)
     assert any("The ledger persists in SQLite" in item.value for item in at.caption)
+
+
+def test_qf_falls_back_to_latest_window_and_renders_without_perp_context(app, monkeypatch):
+    from core import qf_horizons
+    from ui import charts
+
+    now_ms = int(time.time() * 1000)
+    window_open, window_close = qf_horizons.window_bounds("1d", now_ms - 2 * 86_400_000)
+    row = {
+        "id": 31,
+        "horizon": "1d",
+        "window_open_ms": window_open,
+        "window_close_ms": window_close,
+        "version": 1,
+        "status": "CLOSED",
+        "outcome": {"state": "CLOSED"},
+        "payload": {
+            "available": True,
+            "origin": 80_000.0,
+            "directional_regime": "BEARISH",
+            "exact_target_price": 78_000.0,
+            "projected_high": {"price": 82_000.0},
+            "projected_low": {"price": 77_500.0},
+            "invalidation_a": {"above": 82_500.0},
+            "projected_candles": [],
+        },
+    }
+    calls = []
+    monkeypatch.setattr(
+        Store, "qf_horizon_plans",
+        lambda _store, horizon=None, limit=100: [row] if horizon == "1d" else [],
+    )
+    monkeypatch.setattr(qf_horizons, "has_perp_market_data", lambda _market: False)
+    monkeypatch.setattr(
+        charts, "render_qf_projected_candles_chart",
+        lambda _sim, frame, *_args, **_kwargs: calls.append(("candles", frame)),
+    )
+    monkeypatch.setattr(
+        charts, "render_qf_horizon_chart",
+        lambda _sim, frame, *_args, **_kwargs: calls.append(("path", frame)),
+    )
+
+    at = visit(app, "qf")
+
+    assert not at.exception, [error.value for error in at.exception]
+    assert len(calls) == 2
+    assert any("latest stored 1d plan" in item.value and "CLOSED" in item.value
+               and "UTC" in item.value and "PKT" in item.value for item in at.info)
+    assert any("Historical" in item.value and "candles" in item.value
+               for item in at.caption)
+
+
+def test_incomplete_1h_projection_does_not_hide_stored_levels(app, monkeypatch):
+    from core import qf_horizons
+    from ui import charts
+
+    now_ms = int(time.time() * 1000)
+    window_open, window_close = qf_horizons.window_bounds("1h", now_ms)
+    row = {
+        "id": 32,
+        "horizon": "1h",
+        "window_open_ms": window_open,
+        "window_close_ms": window_close,
+        "version": 1,
+        "status": "SCENARIO A ACTIVE",
+        "payload": {
+            "available": True,
+            "horizon": "1h",
+            "origin": 80_000.0,
+            "directional_regime": "BULLISH",
+            "exact_target_price": 81_000.0,
+            "projected_high": {"price": 81_200.0},
+            "projected_low": {"price": 79_800.0},
+            "projected_candle": "15m",
+            "projected_candles": [],
+            "step_breakdown": [],
+        },
+    }
+    calls = []
+    monkeypatch.setattr(
+        Store, "qf_horizon_plans",
+        lambda _store, horizon=None, limit=100: [row] if horizon == "1h" else [],
+    )
+    monkeypatch.setattr(qf_horizons, "has_perp_market_data", lambda _market: False)
+    monkeypatch.setattr(
+        charts, "render_qf_projected_candles_chart",
+        lambda sim, *_args, **_kwargs: calls.append(sim),
+    )
+    monkeypatch.setattr(
+        charts, "render_qf_horizon_chart",
+        lambda sim, *_args, **_kwargs: calls.append(sim),
+    )
+
+    at = visit(app, "qf")
+    at = at.button_group(key="qf_horizon").set_value("1-Hour").run()
+
+    assert not at.exception, [error.value for error in at.exception]
+    assert len(calls) == 2
+    assert all(sim["exact_target_price"] == 81_000.0 for sim in calls)
+    assert any("incomplete 15-minute projection series" in item.value
+               for item in at.warning)
 
 
 def test_quant_forecast_page_is_read_only(app, monkeypatch):
